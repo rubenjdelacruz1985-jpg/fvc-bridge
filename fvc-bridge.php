@@ -2,14 +2,14 @@
 /**
  * Plugin Name: FVC Bridge
  * Description: Token-authenticated REST bridge + self-update channel for Find Vancouver Clinics.
- * Version: 1.16.138
+ * Version: 1.16.139
  * Author: Ruben de la Cruz
  * Update URI: https://github.com/rubenjdelacruz1985-jpg/fvc-bridge
  */
 
 if ( ! defined('ABSPATH') ) exit;
 
-define('FVC_BRIDGE_VERSION',    '1.16.138');
+define('FVC_BRIDGE_VERSION',    '1.16.139');
 define('FVC_BRIDGE_SLUG',       'fvc-bridge');
 define('FVC_BRIDGE_BASENAME',   plugin_basename(__FILE__)); // fvc-bridge/fvc-bridge.php
 define('FVC_BRIDGE_MANIFEST',   'https://github.com/rubenjdelacruz1985-jpg/fvc-bridge/releases/latest/download/manifest.json');
@@ -169,6 +169,17 @@ add_action('rest_api_init', function () {
         'methods'             => 'POST',
         'permission_callback' => 'fvc_bridge_require_token',
         'callback'            => 'fvc_bridge_rest_claim_send_verify',
+    ));
+    // 1.16.139: the Local AI app's FVC screen does what the wp-admin page does, by token.
+    register_rest_route('fvc-bridge/v1', '/submission-dismiss', array(
+        'methods'             => 'POST',
+        'permission_callback' => 'fvc_bridge_require_token',
+        'callback'            => 'fvc_bridge_rest_submission_dismiss',
+    ));
+    register_rest_route('fvc-bridge/v1', '/claim-team-confirmed', array(
+        'methods'             => 'POST',
+        'permission_callback' => 'fvc_bridge_require_token',
+        'callback'            => 'fvc_bridge_rest_claim_team_confirmed',
     ));
     // Token-gated: publish a blog post (SEO content).
     register_rest_route('fvc-bridge/v1', '/publish-post', array(
@@ -2480,6 +2491,36 @@ function fvc_bridge_rest_claim_send_verify($req) {
     return new WP_REST_Response(array('ok' => (bool) $route, 'route' => $route), $route ? 200 : 400);
 }
 
+// Token-only: Dismiss a waiting submission (same as the wp-admin button). Only status 'new' can be dismissed.
+function fvc_bridge_rest_submission_dismiss($req) {
+    global $wpdb;
+    $p = $req->get_json_params();
+    if ( ! is_array($p) ) $p = $req->get_params();
+    $sid = absint($p['submission_id'] ?? 0);
+    $t   = fvc_bridge_table();
+    $sub = $sid ? $wpdb->get_row($wpdb->prepare("SELECT status FROM $t WHERE id = %d", $sid), ARRAY_A) : null;
+    if ( ! $sub ) return new WP_REST_Response(array('ok' => false, 'error' => 'submission not found'), 404);
+    if ( $sub['status'] !== 'new' ) return new WP_REST_Response(array('ok' => false, 'error' => 'not waiting (status ' . $sub['status'] . ')'), 409);
+    $wpdb->update($t, array('status' => 'dismissed'), array('id' => $sid));
+    fvc_bridge_log('submission-dismissed', "sid=$sid");
+    return new WP_REST_Response(array('ok' => true, 'status' => 'dismissed'), 200);
+}
+
+// Token-only: the team confirmed a claim with the clinic (same as the wp-admin Team confirmed button).
+function fvc_bridge_rest_claim_team_confirmed($req) {
+    global $wpdb;
+    $p = $req->get_json_params();
+    if ( ! is_array($p) ) $p = $req->get_params();
+    $sid = absint($p['submission_id'] ?? 0);
+    $t   = fvc_bridge_table();
+    $sub = $sid ? $wpdb->get_row($wpdb->prepare("SELECT type, status FROM $t WHERE id = %d", $sid), ARRAY_A) : null;
+    if ( ! $sub || $sub['type'] !== 'claim' ) return new WP_REST_Response(array('ok' => false, 'error' => 'claim not found'), 404);
+    if ( $sub['status'] !== 'new' ) return new WP_REST_Response(array('ok' => false, 'error' => 'claim is not waiting'), 409);
+    $wpdb->update($t, array('verify_route' => 'team', 'verified_at' => current_time('mysql'), 'verify_hash' => null), array('id' => $sid));
+    fvc_bridge_log('claim-verified', "sid=$sid route=team by=token");
+    return new WP_REST_Response(array('ok' => true), 200);
+}
+
 function fvc_bridge_rest_check_dup($req) {
     $ip = fvc_bridge_ip();
     $k  = 'fvc_bridge_dup_rl_' . md5($ip);
@@ -2583,6 +2624,7 @@ function fvc_bridge_rest_create_listing($req) {
     if ( ! $sub ) { fvc_bridge_log('create-listing-notfound', 'id=' . $sid); return new WP_REST_Response(array('ok' => false, 'error' => 'submission not found'), 404); }
     if ( $sub['type'] !== 'add' ) return new WP_REST_Response(array('ok' => false, 'error' => 'only add-type submissions create listings'), 400);
     if ( $sub['status'] === 'published' ) { fvc_bridge_log('create-listing-dupe', 'id=' . $sid); return new WP_REST_Response(array('ok' => false, 'error' => 'already published', 'post_id' => (int) $sub['matched_post_id']), 409); }
+    if ( $sub['status'] === 'dismissed' ) return new WP_REST_Response(array('ok' => false, 'error' => 'this submission was dismissed'), 409);
 
     // Categories from the submitted services (a clinic can be in several).
     $services = strtolower((string) $sub['services']);
@@ -2770,6 +2812,7 @@ function fvc_bridge_rest_approve_claim($req) {
     if ( ! $sub ) return new WP_REST_Response(array('ok' => false, 'error' => 'submission not found'), 404);
     if ( $sub['type'] !== 'claim' ) return new WP_REST_Response(array('ok' => false, 'error' => 'only claim submissions can be approved'), 400);
     if ( $sub['status'] === 'approved' ) return new WP_REST_Response(array('ok' => false, 'error' => 'already approved'), 409);
+    if ( $sub['status'] === 'dismissed' ) return new WP_REST_Response(array('ok' => false, 'error' => 'this submission was dismissed'), 409);
 
     $listing_id = absint($sub['matched_post_id']);
     if ( ! $listing_id ) {
