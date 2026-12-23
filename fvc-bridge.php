@@ -2,14 +2,14 @@
 /**
  * Plugin Name: FVC Bridge
  * Description: Token-authenticated REST bridge + self-update channel for Find Vancouver Clinics.
- * Version: 1.16.137
+ * Version: 1.16.138
  * Author: Ruben de la Cruz
  * Update URI: https://github.com/rubenjdelacruz1985-jpg/fvc-bridge
  */
 
 if ( ! defined('ABSPATH') ) exit;
 
-define('FVC_BRIDGE_VERSION',    '1.16.137');
+define('FVC_BRIDGE_VERSION',    '1.16.138');
 define('FVC_BRIDGE_SLUG',       'fvc-bridge');
 define('FVC_BRIDGE_BASENAME',   plugin_basename(__FILE__)); // fvc-bridge/fvc-bridge.php
 define('FVC_BRIDGE_MANIFEST',   'https://github.com/rubenjdelacruz1985-jpg/fvc-bridge/releases/latest/download/manifest.json');
@@ -164,6 +164,11 @@ add_action('rest_api_init', function () {
         'methods'             => 'POST',
         'permission_callback' => 'fvc_bridge_require_token',
         'callback'            => 'fvc_bridge_rest_approve_claim',
+    ));
+    register_rest_route('fvc-bridge/v1', '/claim-send-verify', array(
+        'methods'             => 'POST',
+        'permission_callback' => 'fvc_bridge_require_token',
+        'callback'            => 'fvc_bridge_rest_claim_send_verify',
     ));
     // Token-gated: publish a blog post (SEO content).
     register_rest_route('fvc-bridge/v1', '/publish-post', array(
@@ -1003,7 +1008,7 @@ function fvc_bridge_check_update($update, $plugin_data, $plugin_file) {
  *  Phase 1 — submissions store, capture, duplicate detection
  * ============================================================ */
 
-define('FVC_BRIDGE_DB_VERSION', '1');
+define('FVC_BRIDGE_DB_VERSION', '2'); // 2: claim verification columns (22 Dec 2026)
 
 function fvc_bridge_table() { global $wpdb; return $wpdb->prefix . 'fvc_listing_requests'; }
 
@@ -1034,6 +1039,10 @@ function fvc_bridge_install_tables() {
         match_score INT NULL,
         status VARCHAR(20) NOT NULL DEFAULT 'new',
         created_at DATETIME NOT NULL,
+        verify_route VARCHAR(20) NULL,
+        verify_hash CHAR(64) NULL,
+        verify_sent_at DATETIME NULL,
+        verified_at DATETIME NULL,
         PRIMARY KEY  (id),
         KEY status (status),
         KEY type (type)
@@ -1156,6 +1165,29 @@ add_action('wp_footer', function () {
 
 // CASL consent checkbox — injected into the clinic add/claim forms, and wired
 // into their fetch() POST so marketing_consent is included only when ticked.
+// "How we verify" note above the submit button on the claim and add-a-clinic forms (22 Dec 2026).
+add_action('wp_footer', 'fvc_bridge_verify_note_injection');
+function fvc_bridge_verify_note_injection() {
+    echo <<<'HTML'
+<script>(function(){
+  function addNote(){
+    var form = document.getElementById('fvc-form-content');
+    if (!form || document.getElementById('fvc-verify-note')) return;
+    var btn = form.querySelector('.fvc-submit-btn'); if (!btn || !btn.parentNode) return;
+    var claim = /claim-listing/.test(location.pathname);
+    var n = document.createElement('div');
+    n.id = 'fvc-verify-note';
+    n.style.cssText = 'margin:16px 0;padding:12px 16px;border-radius:8px;background:#f5f5f7;font-size:14px;line-height:1.5;text-align:left;color:#3f3f46;';
+    n.innerHTML = claim
+      ? '<strong>How we verify claims.</strong> If your email is on your clinic&#39;s own website domain (like you@yourclinic.ca), we email you a one-click confirm link. Otherwise our team confirms with the clinic through its public phone number or email. You get edit access once it&#39;s confirmed.'
+      : '<strong>How we check new clinics.</strong> Before a clinic goes live, our team confirms it&#39;s a real practice in BC using its Google Maps listing, phone number and website. Already listed? <a href="/claim-listing/">Claim your listing</a> instead.';
+    btn.parentNode.insertBefore(n, btn);
+  }
+  if (document.readyState !== 'loading') addNote(); else document.addEventListener('DOMContentLoaded', addNote);
+})();</script>
+HTML;
+}
+
 add_action('wp_footer', 'fvc_bridge_consent_injection');
 function fvc_bridge_consent_injection() {
     echo <<<'HTML'
@@ -2248,8 +2280,14 @@ function fvc_bridge_claim_handler() {
     $d = fvc_bridge_collect_post();
     if ( ! $d['clinic_name'] || ! $d['email'] || ! $d['contact'] ) { wp_send_json_error('Missing required fields'); }
 
-    $match = fvc_bridge_find_match(array('name' => $d['clinic_name']));
-    fvc_bridge_store_submission('claim', array(
+    // The listing page they claimed from wins; otherwise match by name.
+    $match = null;
+    $from_url = $d['listing_url'] ? url_to_postid($d['listing_url']) : 0;
+    if ( $from_url && get_post_type($from_url) === 'gd_place' ) {
+        $match = array('post_id' => $from_url, 'score' => 100, 'name' => get_the_title($from_url), 'url' => get_permalink($from_url));
+    }
+    if ( ! $match ) $match = fvc_bridge_find_match(array('name' => $d['clinic_name']));
+    $sid = fvc_bridge_store_submission('claim', array(
         'clinic_name' => $d['clinic_name'], 'listing_url' => $d['listing_url'],
         'contact_name' => $d['contact'], 'role' => $d['role'], 'email' => $d['email'], 'phone' => $d['phone'],
         'services' => $d['services'], 'icbc' => $d['icbc'], 'worksafe' => $d['worksafe'], 'billing' => $d['billing'], 'booking' => $d['booking'],
@@ -2270,16 +2308,9 @@ function fvc_bridge_claim_handler() {
         . ($d['notes'] ? '<li>Notes: ' . esc_html($d['notes']) . '</li>' : '') . '</ul>';
     $sent = wp_mail('claim@findvancouverclinics.com', 'New Claim Request: ' . $d['clinic_name'], $admin, $headers);
 
-    $confirm = fvc_bridge_email_shell(
-        'Claim request received',
-        'Thanks, ' . esc_html($d['contact']) . ' - we&#39;ve got it.',
-        '<p style="margin:0 0 18px;font-size:15px;line-height:1.6;color:#3f3f46;">We received your request to claim <strong>' . esc_html($d['clinic_name']) . '</strong>. Here&#39;s what happens next:</p>'
-        . '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:8px 0 24px;">'
-        . '<tr><td style="padding:10px 0;border-bottom:1px solid #eee;font-size:14px;color:#3f3f46;"><span style="color:#09BDB8;font-weight:700;">1.</span>&nbsp; We verify you&#39;re connected to the clinic.</td></tr>'
-        . '<tr><td style="padding:10px 0;border-bottom:1px solid #eee;font-size:14px;color:#3f3f46;"><span style="color:#09BDB8;font-weight:700;">2.</span>&nbsp; We reach out within <strong>1-2 business days</strong>.</td></tr>'
-        . '<tr><td style="padding:10px 0;font-size:14px;color:#3f3f46;"><span style="color:#09BDB8;font-weight:700;">3.</span>&nbsp; Once confirmed, you get access to manage your listing.</td></tr></table>'
-    );
-    wp_mail($d['email'], 'We received your claim request - Find Vancouver Clinics', $confirm, $headers);
+    // One email to the claimant: a confirm link when their email is on the clinic's own
+    // domain, otherwise "our team confirms with your clinic directly".
+    if ( $sid ) fvc_bridge_claim_start_verify($sid);
 
     if ( $d['consent'] ) {
         fvc_bridge_send_brevo($d['email'], $d['contact'], array('CLINIC_NAME' => $d['clinic_name'], 'ROLE' => $d['role'], 'CLAIM_STATUS' => 'pending', 'SERVICES' => $d['services'], 'ICBC_APPROVED' => $d['icbc'], 'WORKSAFE_APPROVED' => $d['worksafe'], 'DIRECT_BILLING' => $d['billing'], 'ONLINE_BOOKING' => $d['booking']));
@@ -2288,6 +2319,167 @@ function fvc_bridge_claim_handler() {
 }
 
 // REST: public duplicate check for the front-end form.
+/* ============================================================
+ *  Claim verification (1.16.138, 22 Dec 2026)
+ *  - Email on the clinic's own website domain: we email a one-time confirm link.
+ *    Clicking it proves they read that inbox. The link page needs a button press,
+ *    so mail scanners that open links do not confirm by themselves.
+ *  - Anything else (gmail, agency, other domain): the team confirms with the clinic
+ *    through its PUBLIC phone or email, never the details the claimant typed.
+ *  - Either way, access is granted only when Ruben presses Approve claim.
+ * ============================================================ */
+
+function fvc_bridge_host($v) {
+    $v = strtolower(trim((string) $v));
+    if ( $v === '' ) return '';
+    if ( strpos($v, '@') !== false && strpos($v, '://') === false ) {
+        $h = substr(strrchr($v, '@'), 1);
+    } else {
+        if ( strpos($v, '://') === false ) $v = 'http://' . $v;
+        $h = (string) parse_url($v, PHP_URL_HOST);
+    }
+    $h = rtrim($h, '.');
+    return strpos($h, 'www.') === 0 ? substr($h, 4) : $h;
+}
+
+function fvc_bridge_is_free_mail($host) {
+    return in_array($host, array('gmail.com', 'googlemail.com', 'hotmail.com', 'hotmail.ca', 'outlook.com', 'live.com', 'live.ca',
+        'msn.com', 'yahoo.com', 'yahoo.ca', 'icloud.com', 'me.com', 'mac.com', 'aol.com', 'shaw.ca', 'telus.net',
+        'protonmail.com', 'proton.me', 'gmx.com', 'mail.com', 'zoho.com'), true);
+}
+
+// True when the email is on the clinic website's own domain (or a subdomain of it).
+// Not the other way round: a site on clinic.janeapp.com must not match anyone@janeapp.com.
+function fvc_bridge_email_on_site($email, $website) {
+    $e = fvc_bridge_host($email);
+    $w = fvc_bridge_host($website);
+    if ( ! $e || ! $w || fvc_bridge_is_free_mail($e) || fvc_bridge_is_free_mail($w) ) return false;
+    return $e === $w || substr($e, -strlen('.' . $w)) === '.' . $w;
+}
+
+function fvc_bridge_listing_website($post_id) {
+    global $wpdb;
+    if ( ! $post_id ) return '';
+    return (string) $wpdb->get_var($wpdb->prepare(
+        "SELECT website FROM {$wpdb->prefix}geodir_gd_place_detail WHERE post_id = %d", (int) $post_id));
+}
+
+function fvc_bridge_confirm_url($sid, $token) {
+    return add_query_arg(array('fvc_claim_confirm' => (int) $sid, 't' => $token), home_url('/'));
+}
+
+// Start (or restart) verification for a claim. $test sends the link whatever the domain
+// (token-only, for testing with Ruben's own address); a test confirmation is never proof.
+// Returns 'email', 'team', 'test' or false.
+function fvc_bridge_claim_start_verify($sid, $test = false) {
+    global $wpdb;
+    $t   = fvc_bridge_table();
+    $sub = $wpdb->get_row($wpdb->prepare("SELECT * FROM $t WHERE id = %d", (int) $sid), ARRAY_A);
+    if ( ! $sub || $sub['type'] !== 'claim' || ! is_email($sub['email']) ) return false;
+
+    $site    = fvc_bridge_listing_website($sub['matched_post_id']);
+    $contact = $sub['contact_name'] ? $sub['contact_name'] : 'there';
+    $clinic  = $sub['matched_post_id'] ? get_the_title((int) $sub['matched_post_id']) : $sub['clinic_name'];
+    $headers = array('Content-Type: text/html; charset=UTF-8', 'From: Find Vancouver Clinics <noreply@findvancouverclinics.com>', 'Reply-To: Find Vancouver Clinics <claim@findvancouverclinics.com>');
+    $p  = '<p style="margin:0 0 16px;font-size:15px;line-height:1.6;color:#3f3f46;">';
+    $sm = '<p style="margin:0 0 12px;font-size:13px;line-height:1.6;color:#6b6b6e;">';
+
+    if ( $test || fvc_bridge_email_on_site($sub['email'], $site) ) {
+        $token = wp_generate_password(32, false, false);
+        $route = $test ? 'test' : 'email';
+        $wpdb->update($t, array('verify_route' => $route, 'verify_hash' => hash('sha256', $token),
+            'verify_sent_at' => current_time('mysql'), 'verified_at' => null), array('id' => (int) $sid));
+        $inner = $p . 'You asked to manage <strong>' . esc_html($clinic) . '</strong> on Find Vancouver Clinics. Because <strong>'
+              . esc_html($sub['email']) . '</strong> is on the clinic&#39;s own website domain, one click confirms it&#39;s you.</p>'
+              . '<table role="presentation" cellpadding="0" cellspacing="0" style="margin:4px 0 22px;"><tr><td style="border-radius:8px;background:#09BDB8;"><a href="'
+              . esc_url(fvc_bridge_confirm_url($sid, $token)) . '" style="display:inline-block;padding:12px 22px;font-size:15px;font-weight:600;color:#fff;text-decoration:none;">Confirm my claim &rarr;</a></td></tr></table>'
+              . $p . 'After you confirm, our team gives you access to edit your listing, usually within 1 business day.</p>'
+              . $sm . 'The link works once and expires in 7 days. If you didn&#39;t ask for this, ignore this email and nothing changes.</p>';
+        wp_mail($sub['email'], 'Confirm your claim of ' . $clinic . ' - Find Vancouver Clinics',
+            fvc_bridge_email_shell('One click to confirm your claim.', 'Confirm your claim, ' . esc_html($contact) . '.', $inner), $headers);
+        fvc_bridge_log('claim-verify-sent', "sid=$sid route=$route");
+        return $route;
+    }
+
+    $wpdb->update($t, array('verify_route' => 'team', 'verify_hash' => null,
+        'verify_sent_at' => current_time('mysql'), 'verified_at' => null), array('id' => (int) $sid));
+    $inner = $p . 'We received your request to manage <strong>' . esc_html($clinic) . '</strong>.</p>'
+          . $p . 'To protect clinics, we confirm every claim before giving access. Your email isn&#39;t on the clinic&#39;s website domain, so our team will confirm with the clinic directly, by a quick call to its public phone number or an email to its public address, within <strong>1&ndash;2 business days</strong>.</p>'
+          . $p . '<strong>Want it faster?</strong> Reply to this email with a photo of your professional licence or the clinic&#39;s signage, or claim again using your email at the clinic&#39;s own domain (for example you@yourclinic.ca) and you&#39;ll get a one-click confirm link.</p>';
+    wp_mail($sub['email'], 'We received your claim request - Find Vancouver Clinics',
+        fvc_bridge_email_shell('Claim request received.', 'Thanks, ' . esc_html($contact) . ' - we&#39;ve got it.', $inner), $headers);
+    fvc_bridge_log('claim-verify-sent', "sid=$sid route=team");
+    return 'team';
+}
+
+// The page the confirm link opens: GET shows a button, POST confirms.
+add_action('template_redirect', 'fvc_bridge_claim_confirm_page', 1);
+function fvc_bridge_claim_confirm_page() {
+    if ( ! isset($_GET['fvc_claim_confirm']) ) return;
+    global $wpdb;
+    nocache_headers();
+    $sid   = absint($_GET['fvc_claim_confirm']);
+    $token = preg_replace('/[^A-Za-z0-9]/', '', (string) ($_GET['t'] ?? ''));
+    $t     = fvc_bridge_table();
+    $sub   = $sid ? $wpdb->get_row($wpdb->prepare("SELECT * FROM $t WHERE id = %d", $sid), ARRAY_A) : null;
+    $clinic = $sub ? ($sub['matched_post_id'] ? get_the_title((int) $sub['matched_post_id']) : $sub['clinic_name']) : '';
+
+    $state = 'bad';
+    if ( $sub && $sub['type'] === 'claim' && $sub['verified_at'] && in_array($sub['verify_route'], array('email', 'test'), true) ) {
+        $state = 'done';
+    } elseif ( $sub && $sub['type'] === 'claim' && in_array($sub['verify_route'], array('email', 'test'), true)
+        && $sub['verify_hash'] && $token && hash_equals($sub['verify_hash'], hash('sha256', $token)) ) {
+        $state = ( strtotime($sub['verify_sent_at']) > current_time('timestamp') - 7 * DAY_IN_SECONDS ) ? 'ok' : 'expired';
+    }
+
+    if ( $state === 'ok' && $_SERVER['REQUEST_METHOD'] === 'POST' ) {
+        $wpdb->update($t, array('verified_at' => current_time('mysql'), 'verify_hash' => null), array('id' => $sid));
+        fvc_bridge_log('claim-verified', "sid=$sid route={$sub['verify_route']}");
+        $headers = array('Content-Type: text/html; charset=UTF-8', 'From: Find Vancouver Clinics <noreply@findvancouverclinics.com>');
+        wp_mail('claim@findvancouverclinics.com', 'Claim email confirmed: ' . $clinic,
+            '<p>' . esc_html($sub['contact_name']) . ' (' . esc_html($sub['email']) . ') clicked the confirm link for <strong>' . esc_html($clinic) . '</strong>'
+            . ($sub['verify_route'] === 'test' ? ' (TEST, not proof)' : '') . '. It is ready for Approve claim in wp-admin, FVC Submissions.</p>', $headers);
+        $state = 'confirmed';
+    }
+
+    $msg = array(
+        'ok'        => array('Confirm your claim', 'You are confirming that you work at <strong>' . esc_html($clinic) . '</strong> and want to manage its listing.', true),
+        'confirmed' => array('Thanks, you&#39;re confirmed', 'Your email is confirmed for <strong>' . esc_html($clinic) . '</strong>. Our team will give you access to your listing shortly, usually within 1 business day. We&#39;ll email you when it&#39;s ready.', false),
+        'done'      => array('Already confirmed', 'This claim was already confirmed. Our team will email you when your access is ready.', false),
+        'expired'   => array('This link has expired', 'Links work for 7 days. Reply to the email we sent you, or contact claim@findvancouverclinics.com, and we&#39;ll send a new one.', false),
+        'bad'       => array('This link isn&#39;t valid', 'It may have been used already or copied incompletely. Contact claim@findvancouverclinics.com if you need help.', false),
+    );
+    list($h, $body, $button) = $msg[$state];
+    status_header(200);
+    header('Content-Type: text/html; charset=UTF-8');
+    header('X-Robots-Tag: noindex');
+    echo '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">'
+       . '<title>' . wp_strip_all_tags($h) . ' - Find Vancouver Clinics</title><style>'
+       . 'body{margin:0;background:#f3f4f6;font:16px/1.6 "Segoe UI",Helvetica,Arial,sans-serif;color:#3f3f46}'
+       . '.c{max-width:520px;margin:48px auto;background:#fff;border-radius:12px;overflow:hidden}'
+       . '.t{background:#09090B;color:#fff;padding:22px 28px;font-weight:700;font-size:18px}.t span{color:#09BDB8}'
+       . '.b{padding:28px}h1{margin:0 0 12px;font-size:22px;color:#09090B}'
+       . 'button{margin-top:16px;border:0;border-radius:8px;background:#09BDB8;color:#fff;font-size:16px;font-weight:600;padding:12px 22px;min-height:44px;cursor:pointer}'
+       . '</style></head><body><div class="c"><div class="t">Find Vancouver Clinics <span>&#10003;</span></div><div class="b">'
+       . '<h1>' . $h . '</h1><p>' . $body . '</p>'
+       . ( $button ? '<form method="post"><button type="submit">Yes, confirm my claim</button></form>' : '<p><a href="' . esc_url(home_url('/')) . '">Back to Find Vancouver Clinics</a></p>' )
+       . '</div></div></body></html>';
+    exit;
+}
+
+// Token-only: send (or resend) verification for a stored claim. test=1 sends the link whatever the domain.
+function fvc_bridge_rest_claim_send_verify($req) {
+    global $wpdb;
+    $p = $req->get_json_params();
+    if ( ! is_array($p) ) $p = $req->get_params();
+    $sid = absint($p['submission_id'] ?? 0);
+    $sub = $sid ? $wpdb->get_row($wpdb->prepare("SELECT type, status FROM " . fvc_bridge_table() . " WHERE id = %d", $sid), ARRAY_A) : null;
+    if ( ! $sub || $sub['type'] !== 'claim' ) return new WP_REST_Response(array('ok' => false, 'error' => 'claim not found'), 404);
+    if ( $sub['status'] !== 'new' ) return new WP_REST_Response(array('ok' => false, 'error' => 'claim is not waiting'), 409);
+    $route = fvc_bridge_claim_start_verify($sid, ! empty($p['test']));
+    return new WP_REST_Response(array('ok' => (bool) $route, 'route' => $route), $route ? 200 : 400);
+}
+
 function fvc_bridge_rest_check_dup($req) {
     $ip = fvc_bridge_ip();
     $k  = 'fvc_bridge_dup_rl_' . md5($ip);
@@ -2321,6 +2513,8 @@ function fvc_bridge_rest_submissions($req) {
     $table  = fvc_bridge_table();
     $rows   = $wpdb->get_results($wpdb->prepare(
         "SELECT * FROM $table WHERE status = %s ORDER BY created_at DESC LIMIT 200", $status), ARRAY_A);
+    foreach ( $rows as &$r ) { unset($r['verify_hash']); } // never hand out the link's hash
+    unset($r);
     return new WP_REST_Response(array('count' => count($rows), 'submissions' => $rows), 200);
 }
 
@@ -2905,6 +3099,14 @@ function fvc_bridge_submissions_page() {
         } elseif ( $act === 'dismiss' ) {
             $wpdb->update(fvc_bridge_table(), array('status' => 'dismissed'), array('id' => $sid));
             $notice = 'Dismissed.';
+        } elseif ( $act === 'send_verify' ) {
+            $route = fvc_bridge_claim_start_verify($sid);
+            $notice = $route === 'email' ? 'Confirm link sent to the claimant&#39;s clinic email.'
+                : ( $route === 'team' ? 'Their email is not on the clinic&#39;s domain, so they were told the team will confirm with the clinic.' : 'Could not send: no valid email on this claim.' );
+        } elseif ( $act === 'team_confirmed' ) {
+            $wpdb->update(fvc_bridge_table(), array('verify_route' => 'team', 'verified_at' => current_time('mysql'), 'verify_hash' => null), array('id' => $sid));
+            fvc_bridge_log('claim-verified', "sid=$sid route=team by=" . get_current_user_id());
+            $notice = 'Marked as confirmed by the team. Approve claim when you are ready.';
         }
     }
 
@@ -2937,7 +3139,8 @@ function fvc_bridge_submissions_page() {
     if ( $notice ) echo '<div class="notice notice-info"><p>' . $notice . '</p></div>';
     if ( ! $rows ) { echo '<p>No new submissions right now. &#127881;</p></div>'; return; }
 
-    echo '<table class="widefat striped"><thead><tr><th>Type</th><th>Clinic</th><th>Contact</th><th>Possible duplicate</th><th>Action</th></tr></thead><tbody>';
+    echo '<p style="max-width:760px;color:#50575e">Claims: an email on the clinic&#39;s own website domain gets a one-click confirm link. Any other email: confirm with the clinic by its <em>public</em> phone or email (never the details the claimant typed), then press Team confirmed. Access is only given when you press Approve claim.</p>';
+    echo '<table class="widefat striped"><thead><tr><th>Type</th><th>Clinic</th><th>Contact</th><th>Possible duplicate</th><th>Verification</th><th>Action</th></tr></thead><tbody>';
     foreach ( $rows as $i => $r ) {
         $dup = $r['matched_post_id'] ? 'matches listing #' . (int) $r['matched_post_id'] . ' (score ' . (int) $r['match_score'] . ')' : '&mdash;';
         if ( ! empty($intra[$i]) ) {
@@ -2948,13 +3151,37 @@ function fvc_bridge_submissions_page() {
         echo '<td><strong>' . esc_html($r['clinic_name']) . '</strong><br><span style="color:#666">' . esc_html($r['website']) . '</span></td>';
         echo '<td>' . esc_html($r['contact_name']) . '<br><span style="color:#666">' . esc_html($r['email']) . '</span></td>';
         echo '<td>' . $dup . '</td>';
+        $verified = $r['type'] === 'claim' && ! empty($r['verified_at']) && $r['verify_route'] !== 'test';
+        $vs = '&mdash;';
+        if ( $r['type'] === 'claim' ) {
+            $when = function ($d) { return $d ? esc_html(mysql2date('j M', $d)) : ''; };
+            if ( $verified ) {
+                $vs = '<span style="color:#008a20;">&#10003; ' . ( $r['verify_route'] === 'email' ? 'Email confirmed ' : 'Team confirmed ' ) . $when($r['verified_at']) . '</span>';
+            } elseif ( $r['verify_route'] === 'test' ) {
+                $vs = 'Test link' . ( $r['verified_at'] ? ' clicked (not proof)' : ' sent' );
+            } elseif ( $r['verify_route'] === 'email' ) {
+                $vs = 'Link sent ' . $when($r['verify_sent_at']) . ', not clicked yet';
+            } elseif ( $r['verify_route'] === 'team' ) {
+                $vs = '<span style="color:#b26a00;">Team to confirm with the clinic</span>';
+            } else {
+                $vs = 'Not started (claim from before 22 Dec)';
+            }
+        }
+        echo '<td>' . $vs . '</td>';
         echo '<td><form method="post" style="margin:0">';
         wp_nonce_field('fvc_submissions');
         echo '<input type="hidden" name="sid" value="' . (int) $r['id'] . '">';
         if ( $r['type'] === 'add' ) {
             echo '<button class="button button-primary" name="fvc_sub_action" value="publish">Publish</button> ';
         } else {
-            echo '<button class="button button-primary" name="fvc_sub_action" value="approve">Approve claim</button> ';
+            $warn = $verified ? '' : ' onclick="return confirm(\'This claim is not verified yet. Give this person edit access anyway?\')"';
+            echo '<button class="button button-primary" name="fvc_sub_action" value="approve"' . $warn . '>Approve claim</button> ';
+            if ( ! $verified ) {
+                echo '<button class="button" name="fvc_sub_action" value="send_verify">' . ( $r['verify_route'] ? 'Resend' : 'Send verification' ) . '</button> ';
+                if ( $r['verify_route'] !== 'email' ) {
+                    echo '<button class="button" name="fvc_sub_action" value="team_confirmed" onclick="return confirm(\'Did the clinic confirm this person through its public phone or email?\')">Team confirmed</button> ';
+                }
+            }
         }
         echo '<button class="button" name="fvc_sub_action" value="dismiss" onclick="return confirm(\'Dismiss this submission?\')">Dismiss</button>';
         echo '</form></td></tr>';
