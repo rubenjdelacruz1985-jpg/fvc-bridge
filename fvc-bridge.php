@@ -2,14 +2,14 @@
 /**
  * Plugin Name: FVC Bridge
  * Description: Token-authenticated REST bridge + self-update channel for Find Vancouver Clinics.
- * Version: 1.16.139
+ * Version: 1.16.140
  * Author: Ruben de la Cruz
  * Update URI: https://github.com/rubenjdelacruz1985-jpg/fvc-bridge
  */
 
 if ( ! defined('ABSPATH') ) exit;
 
-define('FVC_BRIDGE_VERSION',    '1.16.139');
+define('FVC_BRIDGE_VERSION',    '1.16.140');
 define('FVC_BRIDGE_SLUG',       'fvc-bridge');
 define('FVC_BRIDGE_BASENAME',   plugin_basename(__FILE__)); // fvc-bridge/fvc-bridge.php
 define('FVC_BRIDGE_MANIFEST',   'https://github.com/rubenjdelacruz1985-jpg/fvc-bridge/releases/latest/download/manifest.json');
@@ -136,6 +136,7 @@ add_action('rest_api_init', function () {
     // Token-gated: publish an already-stored, approved submission BY ID.
     register_rest_route('fvc-bridge/v1', '/import-place', array('methods'=>'POST','permission_callback'=>'fvc_bridge_has_valid_token','callback'=>'fvc_bridge_rest_import_place'));
     register_rest_route('fvc-bridge/v1', '/category-seo', array('methods'=>'POST','permission_callback'=>'fvc_bridge_has_valid_token','callback'=>'fvc_bridge_rest_category_seo'));
+    register_rest_route('fvc-bridge/v1', '/category-guide', array('methods'=>'POST','permission_callback'=>'fvc_bridge_has_valid_token','callback'=>'fvc_bridge_rest_category_guide'));
     register_rest_route('fvc-bridge/v1', '/create-listing', array(
         'methods'             => 'POST',
         'permission_callback' => 'fvc_bridge_require_token',
@@ -1497,6 +1498,77 @@ function fvc_bridge_category_guide() {
     );
 }
 add_action('wp_footer', 'fvc_bridge_archive_hero', 96);
+
+// 1.16.140: category page guides. A short guide (where the clinics are, ICBC/MSP/direct billing,
+// what to check, questions) under the clinic cards on page 1 of each category, printed as real
+// page text plus FAQPage schema. Stored as term meta; set only through the token route below
+// (sent from Ruben's Local AI app). Empty html removes a guide.
+function fvc_bridge_cat_guide_kses() {
+    return array('h2'=>array(),'h3'=>array(),'p'=>array('class'=>array()),'ul'=>array(),'li'=>array(),'b'=>array(),'strong'=>array(),
+                 'a'=>array('href'=>array()));
+}
+function fvc_bridge_rest_category_guide($req) {
+    $b = $req->get_json_params(); if ( ! is_array($b) ) return new WP_REST_Response(array('ok' => false, 'error' => 'bad body'), 400);
+    $slug = sanitize_title($b['slug'] ?? '');
+    $term = $slug ? get_term_by('slug', $slug, 'gd_placecategory') : false;
+    if ( ! $term ) return new WP_REST_Response(array('ok' => false, 'error' => 'no such category'), 404);
+    $html = (string) ($b['html'] ?? '');
+    if ( strlen($html) > 20000 ) return new WP_REST_Response(array('ok' => false, 'error' => 'guide too long'), 400);
+    if ( $html === '' ) {
+        delete_term_meta($term->term_id, 'fvc_cat_guide_html'); delete_term_meta($term->term_id, 'fvc_cat_guide_faq');
+        fvc_bridge_log('category_guide', $slug . ' removed');
+        return new WP_REST_Response(array('ok' => true, 'removed' => true), 200);
+    }
+    $faq = array();
+    foreach ( (array) ($b['faq'] ?? array()) as $f ) {
+        if ( ! is_array($f) || count($faq) >= 8 ) continue;
+        $q = sanitize_text_field($f[0] ?? ''); $a = sanitize_text_field($f[1] ?? '');
+        if ( $q && $a ) $faq[] = array($q, $a);
+    }
+    update_term_meta($term->term_id, 'fvc_cat_guide_html', wp_kses($html, fvc_bridge_cat_guide_kses()));
+    update_term_meta($term->term_id, 'fvc_cat_guide_faq', wp_json_encode($faq));
+    fvc_bridge_log('category_guide', $slug . ' set, ' . strlen($html) . ' bytes, ' . count($faq) . ' questions');
+    return new WP_REST_Response(array('ok' => true, 'term_id' => $term->term_id, 'link' => get_term_link($term)), 200);
+}
+function fvc_bridge_category_guide_out() {
+    if ( fvc_bridge_is_standalone() ) return;
+    if ( ! function_exists('is_tax') || ! is_tax('gd_placecategory') || is_paged() ) return;
+    $term = get_queried_object(); if ( ! $term || is_wp_error($term) ) return;
+    $html = (string) get_term_meta($term->term_id, 'fvc_cat_guide_html', true); if ( $html === '' ) return;
+    $faq = json_decode((string) get_term_meta($term->term_id, 'fvc_cat_guide_faq', true), true); if ( ! is_array($faq) ) $faq = array();
+    $qa = '';
+    foreach ( $faq as $f ) $qa .= '<h3>' . esc_html($f[0]) . '</h3><p>' . esc_html($f[1]) . '</p>';
+    echo '<section id="fvc-cat-guide" class="fvc-cat-guide" aria-label="Guide"><div class="fvc-cg-in">'
+        . wp_kses($html, fvc_bridge_cat_guide_kses())
+        . ( $qa ? '<h2>Questions</h2>' . $qa : '' ) . '</div></section>' . "\n";
+    if ( $faq ) {
+        $ld = array('@context' => 'https://schema.org', '@type' => 'FAQPage', 'mainEntity' => array());
+        foreach ( $faq as $f ) $ld['mainEntity'][] = array('@type' => 'Question', 'name' => $f[0], 'acceptedAnswer' => array('@type' => 'Answer', 'text' => $f[1]));
+        echo '<script type="application/ld+json">' . wp_json_encode($ld) . '</script>' . "\n";
+    }
+    echo <<<'HTML'
+<style>
+.fvc-cat-guide{background:#fff;padding:56px 24px 64px;}
+.fvc-cat-guide .fvc-cg-in{max-width:760px;margin:0 auto;color:#3f3f46;font-size:17px;line-height:1.6;}
+.fvc-cat-guide h2{color:#09090b;font-size:28px;font-weight:500;letter-spacing:-.02em;line-height:1.2;margin:40px 0 12px;}
+.fvc-cat-guide h2:first-child{margin-top:0;}
+.fvc-cat-guide h3{color:#09090b;font-size:17px;font-weight:600;margin:24px 0 4px;}
+.fvc-cat-guide p{margin:0 0 12px;}
+.fvc-cat-guide ul{margin:0 0 12px;padding-left:20px;}
+.fvc-cat-guide li{margin:0 0 8px;}
+.fvc-cat-guide b{color:#09090b;font-weight:600;}
+.fvc-cat-guide a{color:#0a7d7a;text-decoration:underline;text-underline-offset:2px;}
+.fvc-cat-guide p.src{font-size:14px;color:#71717a;margin-top:32px;}
+@media(max-width:768px){.fvc-cat-guide{padding:40px 16px 48px;}.fvc-cat-guide h2{font-size:24px;}}
+</style>
+<script>(function(){function mv(){var g=document.getElementById('fvc-cat-guide');if(!g)return;
+var c=document.querySelector('.fvc-cta-wrap')||document.querySelector('.fvc-ft-main');
+if(c&&c.parentNode)c.parentNode.insertBefore(g,c);}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',mv);else mv();})();</script>
+HTML;
+}
+add_action('wp_footer', 'fvc_bridge_category_guide_out', 94);
+
 function fvc_bridge_archive_hero() {
     if ( fvc_bridge_is_standalone() ) return;
     $isCat  = function_exists('is_tax') && is_tax('gd_placecategory');
