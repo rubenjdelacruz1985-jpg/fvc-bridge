@@ -2,14 +2,14 @@
 /**
  * Plugin Name: FVC Bridge
  * Description: Token-authenticated REST bridge + self-update channel for Find Vancouver Clinics.
- * Version: 1.16.140
+ * Version: 1.16.141
  * Author: Ruben de la Cruz
  * Update URI: https://github.com/rubenjdelacruz1985-jpg/fvc-bridge
  */
 
 if ( ! defined('ABSPATH') ) exit;
 
-define('FVC_BRIDGE_VERSION',    '1.16.140');
+define('FVC_BRIDGE_VERSION',    '1.16.141');
 define('FVC_BRIDGE_SLUG',       'fvc-bridge');
 define('FVC_BRIDGE_BASENAME',   plugin_basename(__FILE__)); // fvc-bridge/fvc-bridge.php
 define('FVC_BRIDGE_MANIFEST',   'https://github.com/rubenjdelacruz1985-jpg/fvc-bridge/releases/latest/download/manifest.json');
@@ -136,6 +136,7 @@ add_action('rest_api_init', function () {
     // Token-gated: publish an already-stored, approved submission BY ID.
     register_rest_route('fvc-bridge/v1', '/import-place', array('methods'=>'POST','permission_callback'=>'fvc_bridge_has_valid_token','callback'=>'fvc_bridge_rest_import_place'));
     register_rest_route('fvc-bridge/v1', '/category-seo', array('methods'=>'POST','permission_callback'=>'fvc_bridge_has_valid_token','callback'=>'fvc_bridge_rest_category_seo'));
+    register_rest_route('fvc-bridge/v1', '/listing-category', array('methods'=>'POST','permission_callback'=>'fvc_bridge_has_valid_token','callback'=>'fvc_bridge_rest_listing_category'));
     register_rest_route('fvc-bridge/v1', '/category-guide', array('methods'=>'POST','permission_callback'=>'fvc_bridge_has_valid_token','callback'=>'fvc_bridge_rest_category_guide'));
     register_rest_route('fvc-bridge/v1', '/create-listing', array(
         'methods'             => 'POST',
@@ -1498,6 +1499,38 @@ function fvc_bridge_category_guide() {
     );
 }
 add_action('wp_footer', 'fvc_bridge_archive_hero', 96);
+
+// 1.16.141: fix a listing filed under the wrong category (Ruben's yes, from the Local AI app's
+// "filed wrong" list). Sets the listing's categories to the given slugs, and/or moves it between
+// publish and draft (hide, never delete). Audit-logged with the before and after.
+function fvc_bridge_rest_listing_category($req) {
+    $b = $req->get_json_params(); if ( ! is_array($b) ) return new WP_REST_Response(array('ok' => false, 'error' => 'bad body'), 400);
+    $id = (int) ($b['id'] ?? 0); $post = $id ? get_post($id) : null;
+    if ( ! $post || $post->post_type !== 'gd_place' ) return new WP_REST_Response(array('ok' => false, 'error' => 'not a clinic listing'), 404);
+    $before = wp_get_object_terms($id, 'gd_placecategory', array('fields' => 'slugs'));
+    $out = array('ok' => true, 'id' => $id, 'name' => html_entity_decode($post->post_title, ENT_QUOTES), 'before' => $before, 'status_before' => $post->post_status);
+    if ( isset($b['cats']) ) {
+        $ids = array();
+        foreach ( (array) $b['cats'] as $slug ) {
+            $t = get_term_by('slug', sanitize_title($slug), 'gd_placecategory');
+            if ( ! $t ) return new WP_REST_Response(array('ok' => false, 'error' => 'no such category: ' . sanitize_title($slug)), 400);
+            $ids[] = (int) $t->term_id;
+        }
+        if ( ! $ids ) return new WP_REST_Response(array('ok' => false, 'error' => 'cats empty; hide it with status draft instead'), 400);
+        $r = wp_set_object_terms($id, $ids, 'gd_placecategory', false);
+        if ( is_wp_error($r) ) return new WP_REST_Response(array('ok' => false, 'error' => $r->get_error_message()), 500);
+        global $wpdb; $t = $wpdb->prefix . 'geodir_gd_place_detail';
+        $wpdb->update($t, array('post_category' => ',' . implode(',', $ids) . ',', 'default_category' => $ids[0]), array('post_id' => $id));
+        clean_post_cache($id);
+    }
+    if ( isset($b['status']) && in_array($b['status'], array('draft', 'publish'), true) && $b['status'] !== $post->post_status ) {
+        wp_update_post(array('ID' => $id, 'post_status' => $b['status']));
+    }
+    $out['after'] = wp_get_object_terms($id, 'gd_placecategory', array('fields' => 'slugs'));
+    $out['status'] = get_post_status($id);
+    fvc_bridge_log('listing_category', $id . ' ' . implode(',', $before) . ' -> ' . implode(',', $out['after']) . ', ' . $out['status_before'] . ' -> ' . $out['status']);
+    return new WP_REST_Response($out, 200);
+}
 
 // 1.16.140: category page guides. A short guide (where the clinics are, ICBC/MSP/direct billing,
 // what to check, questions) under the clinic cards on page 1 of each category, printed as real
